@@ -90,6 +90,7 @@ label.tg input{width:20px;height:20px;accent-color:var(--blue)}
 <button class="btn ghost" id="recenter">Recenter</button>
 </div>
 <p class="small" id="camNote" style="margin-top:8px">Sit at your normal distance, face the screen, then press Recenter.</p>
+<label class="tg"><input type="checkbox" id="gest" checked> Hand gestures (pinch to rotate, two-hand pinch to zoom)</label>
 <div class="sl" style="margin-top:6px"><span>Strength</span><input type="range" id="sens" min="0.4" max="2.5" step="0.05" value="1.2"><output id="sensO">1.2</output></div>
 <div class="sl"><span>Distance</span><input type="range" id="dist" min="2" max="8" step="0.1" value="4"><output id="distO">4.0</output></div>
 </section>
@@ -292,7 +293,11 @@ async function startCam(){
     const fs=await v.FilesetResolver.forVisionTasks(MP+'/wasm');
     const opts=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',delegate:d},runningMode:'VIDEO',minDetectionConfidence:0.5});
     try{det=await v.FaceDetector.createFromOptions(fs,opts('GPU'))}catch{det=await v.FaceDetector.createFromOptions(fs,opts('CPU'))}
-    mode='camera';neutral=null;status('Looking for your face…');$('hint').textContent='Move your head to look around · drag to rotate the part';
+    mode='camera';neutral=null;status('Loading hand tracker…');
+    const hopts=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:d},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:0.5,minTrackingConfidence:0.5});
+    try{try{hands=await v.HandLandmarker.createFromOptions(fs,hopts('GPU'))}catch{hands=await v.HandLandmarker.createFromOptions(fs,hopts('CPU'))}}
+    catch(e){$('camNote').textContent='Hand tracker failed to load; head tracking still works.'}
+    status('Looking for your face…');$('hint').textContent=hands?'Pinch thumb + index to grab and turn · pinch with both hands to zoom':'Move your head to look around · drag to rotate the part';
     $('camBtn').textContent='Camera on';
   }catch(e){status('Face tracker failed to load','off');$('camNote').textContent='Could not load the face tracker ('+e.message+'). Check your connection and try again.';$('camBtn').disabled=false}
 }
@@ -301,17 +306,69 @@ $('recenter').addEventListener('click',()=>{neutral=null;if(mode==='pointer')set
 
 function track(now){
   if(!det||vid.readyState<2||vid.currentTime===lastT)return;
-  lastT=vid.currentTime;
-  const r=det.detectForVideo(vid,now),vw=vid.videoWidth,vh=vid.videoHeight;
+  lastT=vid.currentTime;tick++;
+  const vw=vid.videoWidth,vh=vid.videoHeight;
   ov.width=vw;ov.height=vh;octx.clearRect(0,0,vw,vh);
-  const d=r.detections?.[0];
-  if(!d){if(++lost>15){status('Face lost — easing back','');target.set(0,0,ez0)}return}
-  lost=0;const b=d.boundingBox,cx=(b.originX+b.width/2)/vw,cy=(b.originY+b.height/2)/vh,fw=b.width/vw;
-  octx.strokeStyle='#00a05a';octx.lineWidth=4;octx.strokeRect(b.originX,b.originY,b.width,b.height);
-  if(!neutral){neutral={cx,cy,fw};}
-  status('Tracking your head','ok');
-  const z=Math.max(ez0*.5,Math.min(ez0*2,ez0*neutral.fw/fw)),g=1.15*z*sens;
-  target.set((neutral.cx-cx)*g,(neutral.cy-cy)*g*(vh/vw),z);
+  // face → head position
+  const d=det.detectForVideo(vid,now).detections?.[0];
+  if(!d){if(++lost>15){status('Face lost — easing back','');target.set(0,0,ez0)}}
+  else{
+    lost=0;const b=d.boundingBox,cx=(b.originX+b.width/2)/vw,cy=(b.originY+b.height/2)/vh,fw=b.width/vw;
+    octx.strokeStyle='#00a05a';octx.lineWidth=4;octx.strokeRect(b.originX,b.originY,b.width,b.height);
+    if(!neutral)neutral={cx,cy,fw};
+    status('Tracking your head','ok');
+    const z=Math.max(ez0*.5,Math.min(ez0*2,ez0*neutral.fw/fw)),g=1.15*z*sens;
+    target.set((neutral.cx-cx)*g,(neutral.cy-cy)*g*(vh/vw),z);
+  }
+  // hands → rotate / zoom (every other frame on slow devices keeps head tracking smooth)
+  if(hands&&$('gest').checked&&(tick%2===0||fast))trackHands(now,vw,vh);
+  else if(!$('gest').checked)grab=null;
+  if(lastHands)drawHands(lastHands,vw,vh);
+}
+
+// pinch gestures
+let hands=null,tick=0,fast=false,grab=null,lastHands=null,hv={x:0,y:0};
+const pinchOn={};
+const dist2=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function trackHands(now,vw,vh){
+  const t0=performance.now(),r=hands.detectForVideo(vid,now);
+  fast=performance.now()-t0<12;
+  const seen={},pinches=[];
+  lastHands=[];
+  (r.landmarks||[]).forEach((lm,i)=>{
+    const k=r.handedness?.[i]?.[0]?.categoryName||('h'+i);seen[k]=1;
+    const size=dist2(lm[0],lm[9])||1e-3,p=dist2(lm[4],lm[8])/size;
+    const on=pinchOn[k]?p<0.5:p<0.3;pinchOn[k]=on;
+    const m={x:(lm[4].x+lm[8].x)/2,y:(lm[4].y+lm[8].y)/2};
+    lastHands.push({lm,on,m});if(on)pinches.push(m);
+  });
+  for(const k in pinchOn)if(!seen[k])pinchOn[k]=false;
+  if(pinches.length>=2){
+    const dd=dist2(pinches[0],pinches[1]),z=$('zoom');
+    if(grab?.mode!=='zoom')grab={mode:'zoom',d0:dd,z0:+z.value};
+    else{z.value=Math.max(.5,Math.min(2,grab.z0*dd/grab.d0));z.dispatchEvent(new Event('input'))}
+    hv={x:0,y:0};$('hint').textContent='Zooming — spread or close your hands';
+  }else if(pinches.length===1){
+    const m=pinches[0];
+    if(grab?.mode!=='rot'){grab={mode:'rot',x:m.x,y:m.y};hv={x:0,y:0}}
+    else{
+      const sx=grab.x+(m.x-grab.x)*0.6,sy=grab.y+(m.y-grab.y)*0.6; // smooth jitter
+      const dy=-(sx-grab.x)*7,dx=(sy-grab.y)*7;                  // camera image is mirrored
+      ry+=dy;rx=Math.max(-1.6,Math.min(1.6,rx+dx));hv={x:dx,y:dy};grab.x=sx;grab.y=sy;
+    }
+    $('hint').textContent='Rotating — release the pinch to let go';
+  }else{
+    if(grab)$('hint').textContent='Pinch thumb + index to grab and turn · pinch with both hands to zoom';
+    grab=null;
+  }
+}
+function drawHands(hs,vw,vh){
+  hs.forEach(({lm,on,m})=>{
+    octx.fillStyle='rgba(255,255,255,.8)';
+    lm.forEach(p=>{octx.beginPath();octx.arc(p.x*vw,p.y*vh,3,0,7);octx.fill()});
+    octx.fillStyle=on?'#ffb400':'#0a5cff';
+    octx.beginPath();octx.arc(m.x*vw,m.y*vh,on?12:7,0,7);octx.fill();
+  });
 }
 
 // resize + render
@@ -323,7 +380,8 @@ function frame(now){
   const dt=Math.min(.05,(now-prev)/1000);prev=now;
   track(now);
   eye.lerp(target,mode==='camera'?0.35:0.18);
-  if($('spin').checked)ry+=dt*0.35;
+  if($('spin').checked&&!grab)ry+=dt*0.35;
+  if(!grab&&(Math.abs(hv.x)+Math.abs(hv.y)>1e-4)){ry+=hv.y;rx=Math.max(-1.6,Math.min(1.6,rx+hv.x));hv.x*=0.9;hv.y*=0.9} // fling momentum
   pivot.rotation.set(rx,ry,0,'YXZ');
   // off-axis projection: screen is the rectangle (±W,±H) at z=0
   const n=0.05,f=60,k=n/eye.z;
